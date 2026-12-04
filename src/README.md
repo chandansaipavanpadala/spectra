@@ -1,137 +1,43 @@
-# Hardware Source Modules (`src/`)
+# Hardware RTL Sources & Co-Simulation Testbench (`src/`)
 
-## 1. Directory Overview & HDL Standards
+All hardware modules in this directory strictly conform to **IEEE Std 1364-2001** Verilog for portability across Xilinx Vivado (`2020.1+`) and standard RTL simulators. For end-to-end execution commands and project metrics, see [`../scripts/README.md`](../scripts/README.md) and [`../README.md`](../README.md).
 
-This directory contains the synthesizable Register-Transfer Level (RTL) Verilog source files and simulation testbenches for the SPECTRA framework. All modules conform to the **IEEE Std 1364-2001** (IEEE Standard for Verilog Hardware Description Language) specification, ensuring cross-platform portability across major Electronic Design Automation (EDA) synthesis and simulation environments, including Xilinx Vivado (2020.1 and newer), Synopsys VCS, Cadence Incisive, and open-source simulators (Icarus Verilog, Verilator).
+## Module Inventory
 
-The hardware implementation serves as the physical benchmark substrate for post-silicon side-channel power proxy extraction, modeling both non-infected golden cryptographic silicon and covertly modified Trojan-bearing integrated circuits.
+| File | Top Module | Role |
+| :--- | :--- | :--- |
+| [`aes_128.v`](aes_128.v) | `aes_128` | Clean golden 128-bit FIPS-197 AES cryptographic core |
+| [`aes_128_trojan.v`](aes_128_trojan.v) | `aes_128_trojan` | Identical AES datapath plus `DONT_TOUCH`-protected implicit 2-bit counter Trojan |
+| [`tb_sidechannel.v`](tb_sidechannel.v) | `tb_sidechannel` | Lockstep 10 MHz co-simulation testbench and switching trace logger |
 
----
+## 1. Golden Core (`aes_128.v`)
 
-## 2. File Manifest & File Descriptions
+`aes_128` implements an iterative 10-round AES-128 datapath using a three-state FSM (`STATE_IDLE = 2'b00`, `STATE_ROUND = 2'b01`, `STATE_FINAL = 2'b10`), a complete 256-entry FIPS-197 `SubBytes` S-Box lookup function, `ShiftRows`, `GF(2^8)` `xtime`-based `MixColumns` (rounds 1-9, omitted in round 10), and `AddRoundKey` key expansion.
 
-| Filename | Module Identifier | Primary Function | Synthesis Target |
+| Port | Direction | Width | Description |
 | :--- | :--- | :--- | :--- |
-| [`aes_128.v`](file:///p:/OneDrive%20-%20Amrita%20vishwa%20vidyapeetham/ASEB/B.Tech/4th%20Year/7th%20Semester/Hardware%20Security%20and%20Trust/Project/spectra/src/aes_128.v) | `aes_128` | Baseline 128-bit AES cryptographic core (Golden reference) | Synthesizable RTL (FPGA / ASIC) |
-| [`aes_128_trojan.v`](file:///p:/OneDrive%20-%20Amrita%20vishwa%20vidyapeetham/ASEB/B.Tech/4th%20Year/7th%20Semester/Hardware%20Security%20and%20Trust/Project/spectra/src/aes_128_trojan.v) | `aes_128_trojan` | AES core with covert 2-bit counter Trojan (~0.1% area overhead) | Synthesizable RTL (FPGA / ASIC) |
-| [`tb_sidechannel.v`](file:///p:/OneDrive%20-%20Amrita%20vishwa%20vidyapeetham/ASEB/B.Tech/4th%20Year/7th%20Semester/Hardware%20Security%20and%20Trust/Project/spectra/src/tb_sidechannel.v) | `tb_sidechannel` | Cycle-accurate lockstep simulation testbench & power trace recorder | Simulation Only |
+| `clk` | Input | `1` | Master clock (`10 MHz`, `100 ns` period) |
+| `rst_n` | Input | `1` | Active-low asynchronous reset |
+| `start` | Input | `1` | Starts a 10-round encryption block |
+| `key_in` | Input | `128` | 128-bit cipher key |
+| `state_in` | Input | `128` | 128-bit plaintext input block |
+| `state_out` | Output | `128` | 128-bit ciphertext output (`reg`) |
+| `done` | Output | `1` | Asserted high for one cycle upon completion (`reg`) |
 
-### Individual File Descriptions
-- **`aes_128.v`:** Synthesizable IEEE 1364-2001 Verilog implementation of an iterative 10-round Advanced Encryption Standard (AES) engine with a 128-bit datapath. Features synchronous active-low reset, explicit register typing, modular S-Box byte substitution, shift-row permutations, and Galois field mix-column transformations representing clean golden reference silicon.
-- **`aes_128_trojan.v`:** Synthesizable Trojan-infected AES cipher core containing identical functional logic to `aes_128.v` alongside an embedded 0.1% area footprint synchronous 2-bit counter Trojan. Remains dormant under normal execution and triggers only on a rare 32-bit state prefix, toggling an internal capacitive load without corrupting the functional ciphertext output pins.
-- **`tb_sidechannel.v`:** High-speed lockstep simulation testbench that instantiates both the golden and infected AES cores under identical 10 MHz clock and low-toggle stimulus vectors. Records cycle-by-cycle simulated dynamic current consumption and streams time-domain power proxy traces into CSV output sinks in the `reports/` directory.
+## 2. Trojan Core (`aes_128_trojan.v`)
 
----
+`aes_128_trojan` preserves bit-exact functional equivalence on `state_out` and `done` while embedding an always-on sequential payload modeling the sub-1% counter Trojan from He et al. (2024):
 
-## 3. Module Specifications & Implementation Details
+- **Protected Trojan Elements:** `trojan_counter[1:0]` (always-on mod-4 synchronous counter), `trojan_trigger` (`trojan_counter == 2'b11`), `er_internal_tap` (`state_reg[0] ^ round_key[0]`), and `er_payload_reg` (latches `er_internal_tap & trojan_trigger`).
+- **Synthesis Retention:** All four Trojan nodes carry `(* DONT_TOUCH = "true" *)` attributes so Vivado cannot optimize away unconnected side-channel registers during Out-of-Context synthesis (`+3` RTL flip-flops: `328 -> 331`, mapping to `+4` post-synth FFs and `+5` Slice LUTs).
 
-### 3.1 `aes_128.v` (Golden Cryptographic Core)
+## 3. Lockstep Co-Simulation Testbench (`tb_sidechannel.v`)
 
-The `aes_128` module implements an iterative 10-round Advanced Encryption Standard (AES) datapath with a 128-bit block size and a 128-bit key length. The architecture utilizes an iterative finite-state machine (FSM) to optimize silicon area while generating realistic switching activity for power analysis.
+`tb_sidechannel` instantiates `uut_golden` (`aes_128`) and `uut_trojan` (`aes_128_trojan`) side by side at `10 MHz` (`always #50 clk = ~clk;`):
 
-#### Port Interface Definition
+- **Stimulus & Watchdog:** Cycles through the top-10 low-toggle plaintext vectors (`opt_patterns[0..9]`, Hamming weights `1` to `10` with key `128'h00010203_04050607_08090A0B_0C0D0E0F`) for `1,000` active encryption cycles, guarded by a `#5000000` (`5 ms`) global watchdog timeout to prevent Vivado `xsim` hangs.
+- **Bitwise Telemetry & Parity Assertion:** Computes cycle-by-cycle XOR Hamming transitions across `state_reg`, `round_key`, `trojan_counter`, and `er_payload_reg`, asserts `cipher_match = (state_out_golden === state_out_trojan)` (`1` on all `1,000` cycles), and logs [`../reports/power_trace_golden.csv`](../reports/power_trace_golden.csv) (`81.726` mean toggles/cycle, `20.759 mV` shunt mean) and [`../reports/power_trace_trojan.csv`](../reports/power_trace_trojan.csv) (`83.510` mean toggles/cycle, `20.839 mV` shunt mean, `+2.18%` switching excess).
 
-| Port Name | Direction | Width (bits) | Type | Functional Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `clk` | Input | 1 | `wire` | Primary system clock ($f_{\text{clk}} = 10\text{ MHz}$, 100 ns period) |
-| `rst_n` | Input | 1 | `wire` | Active-low asynchronous/synchronous system reset |
-| `start` | Input | 1 | `wire` | Single-cycle pulse initiating a 10-round encryption cycle |
-| `key_in` | Input | 128 | `wire` | Master cipher key vector |
-| `state_in` | Input | 128 | `wire` | Plaintext input data block |
-| `state_out` | Output | 128 | `reg` | Ciphertext output block (valid on `done = 1`) |
-| `done` | Output | 1 | `reg` | Active-high status flag indicating encryption completion |
+## 4. Out-of-Context (OOC) Synthesis Rationale
 
-#### Datapath Architecture & FSM Operation
-
-The datapath operates across three primary state machine registers:
-- `STATE_IDLE` (`2'b00`): Awaiting assertion of `start`. When asserted, `state_reg` is initialized with the pre-round key addition (`state_in ^ key_in`), and the round counter is set to `4'd1`.
-- `STATE_ROUND` (`2'b01`): Executes iterative transformations for rounds 1 through 9:
-  1. `sub_bytes_128`: 16-byte parallel S-Box substitution lookup.
-  2. `shift_rows_128`: Vectorized cyclical byte permutation across rows.
-  3. `mix_columns_128`: Galois Field linear combination transformation.
-  4. `round_key` addition: Bitwise XOR with round-derived key schedule.
-- `STATE_FINAL` (`2'b10`): Executes Round 10 omitting `mix_columns_128`, commits output to `state_out`, and asserts `done`.
-
-```
-                    +------------------------------------+
-                    |             STATE_IDLE             |
-                    +------------------------------------+
-                                      | (start == 1)
-                                      v
-                    +------------------------------------+
-                    |            STATE_ROUND             | <---+
-                    | (SubBytes + ShiftRows + MixCols)   |     | (round_count < 10)
-                    +------------------------------------+ ----+
-                                      | (round_count == 10)
-                                      v
-                    +------------------------------------+
-                    |            STATE_FINAL             |
-                    | (SubBytes + ShiftRows + KeyAdd)    |
-                    +------------------------------------+
-                                      |
-                                      v
-                                 (done == 1)
-```
-
----
-
-### 3.2 `aes_128_trojan.v` (Trojan-Infected Cryptographic Core)
-
-The `aes_128_trojan` module incorporates an identical functional datapath to `aes_128.v`, augmented with a dormant, covert synchronous Hardware Trojan. 
-
-#### Hardware Trojan Architectural Characteristics
-
-1. **Silicon Area Footprint:**
-   The Trojan consists of a 32-bit state comparator, a 2-bit synchronous counter (`trojan_counter`), a trigger latch (`trojan_trigger`), and a toggle flip-flop (`trojan_payload`). This equates to approximately **0.1% silicon area overhead** relative to the AES core, meeting the stringent sub-1% stealth criteria defined in the IEEE JIOT 2024 reference paper.
-
-2. **Trigger Mechanism (Rare Corner-Case Activation):**
-   The Trojan monitors internal datapath state bits without tapping external IO pins:
-   ```verilog
-   assign rare_pattern_match = (state_in[31:0] == 32'hA5A5_5A5A);
-   ```
-   Activation requires four successive occurrences (`trojan_counter == 2'b11`) of this rare 32-bit condition during active encryption starts, ensuring that traditional random functional testing will not inadvertently trigger the payload.
-
-3. **Implicit Payload Execution (Non-Destructive Side-Channel Modulation):**
-   Upon activation (`trojan_trigger = 1`), the payload executes:
-   ```verilog
-   if (trojan_trigger) begin
-       trojan_payload <= ~trojan_payload;
-   end
-   ```
-   - **Zero Ciphertext Tampering:** `state_out` is generated identically to the golden core. Functional verification against NIST SP 800-38A test vectors passes with zero bit discrepancies.
-   - **Side-Channel Capacitive Modulation:** The toggle flip-flop introduces localized dynamic current transients ($\Delta I_{dd}$) into the power distribution network, generating subtle inter-harmonic spectral lines ($15\text{ MHz}$, $25\text{ MHz}$, $35\text{ MHz}$) captured by SPECTRA's feature extraction pipeline.
-
----
-
-### 3.3 `tb_sidechannel.v` (Simulation Testbench & Trace Recorder)
-
-The testbench provides an automated physical proxy simulation environment for side-channel trace generation.
-
-#### Lockstep Co-Simulation Architecture
-
-Both the golden core (`uut_golden`) and the Trojan core (`uut_trojan`) are instantiated in parallel, driven by synchronous stimulus:
-- **System Clock:** Generated with a 100 ns period ($f_{\text{clk}} = 10\text{ MHz}$) using `#50 clk = ~clk;`.
-- **Low-Toggle Stimulus Optimization:** Stimulus sequences are constrained to minimize core switching noise ($d_{\text{AES}}$), preventing dynamic noise masking of the 0.1% Trojan signature:
-  ```verilog
-  repeat (1000) begin
-      @ (posedge clk);
-      start <= 1'b1;
-      state_in <= {96'h0, $random};
-      @ (posedge clk);
-      start <= 1'b0;
-      @ (posedge done_golden);
-  end
-  ```
-- **Trace Output Sinks:** Trace streams are committed to [`reports/power_trace_golden.csv`](file:///p:/OneDrive%20-%20Amrita%20vishwa%20vidyapeetham/ASEB/B.Tech/4th%20Year/7th%20Semester/Hardware%20Security%20and%20Trust/Project/spectra/reports/power_trace_golden.csv) and [`reports/power_trace_trojan.csv`](file:///p:/OneDrive%20-%20Amrita%20vishwa%20vidyapeetham/ASEB/B.Tech/4th%20Year/7th%20Semester/Hardware%20Security%20and%20Trust/Project/spectra/reports/power_trace_trojan.csv) using `$fdisplay`, `$dumpflush`, and `$fclose`.
-
----
-
-## 4. Synthesis & Timing Considerations
-
-When targeting Xilinx 7-Series or Spartan architectures:
-1. **Clock Period Constraint:** Specify a 100 ns clock period (`create_clock -period 100.000 -name clk [get_ports clk]`). The critical path runs through `sub_bytes_128` and `mix_columns_128` logic trees, yielding positive slack ($> 85\text{ ns}$) under 28 nm / 90 nm FPGA primitives.
-2. **Preservation of Trojan Logic:** When synthesizing `aes_128_trojan.v`, ensure boundary optimization and unused net pruning do not eliminate the implicit payload:
-   ```tcl
-   set_property DONT_TOUCH true [get_cells uut_trojan/trojan_*]
-   ```
-3. **Reset De-assertion:** `rst_n` must be cleanly de-asserted synchronously to the negative clock edge to avoid metastability in round counters.
+Both cores expose `388` total I/O pins (`128` `key_in` + `128` `state_in` + `128` `state_out` + `4` control/status), exceeding the `210` Bonded IOB limit of the Artix-7 `xc7a35tcsg324-1` package. Vivado therefore synthesizes each core using `synth_design -mode out_of_context` with `create_clock -period 100.000 -name clk [get_ports clk]`, eliminating spurious IOB buffer inflation while isolating pure CLB/FF/timing overhead. Because Vivado vectorless `report_power` quantizes power estimates to `1 mW` granularity (`5.0 mW` dynamic / `68.0 mW` static / `73.0 mW` total for both cores), microwatt Trojan leakage sits below the tool reporting floor and is quantified at high resolution via the co-simulation CSV telemetry in [`../reports/README.md`](../reports/README.md).
